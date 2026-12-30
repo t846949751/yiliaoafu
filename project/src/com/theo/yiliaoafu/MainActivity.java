@@ -225,7 +225,7 @@ public class MainActivity extends Activity {
         DataStore ds = DataStore.get(this);
         LinearLayout box = D.vbox(this);
         box.setPadding(D.dp(this, 20), D.dp(this, 8), D.dp(this, 20), D.dp(this, 4));
-        TextView tip = D.tv(this, "请填写你的 Gemini API Key（可在 Google AI Studio 免费申请）。Key 只保存在本机，不会上传到其他地方。", 15, D.SUB, false);
+        TextView tip = D.tv(this, "请填写你的 B.AI API Key（在 b.ai 后台创建）。Key 只保存在本机，不会上传到其他地方。", 15, D.SUB, false);
         box.addView(tip);
         EditText et = D.edit(this, "粘贴 API Key");
         et.setSingleLine(true);

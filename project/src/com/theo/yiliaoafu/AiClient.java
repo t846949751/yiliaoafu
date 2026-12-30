@@ -15,15 +15,14 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Gemini API 客户端。所有网络请求都在后台线程，回调切回主线程。
- * 接口：https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
- * 请求头 x-goog-api-key；图片用 inlineData base64。不硬编码任何 Key。
+ * AI 客户端（B.AI 中继，OpenAI 兼容接口）。所有网络请求都在后台线程，回调切回主线程。
+ * 接口：https://api.b.ai/v1/chat/completions，请求头 Authorization: Bearer {key}。
+ * 图片用 image_url data URI。不硬编码任何 Key，Key 由用户在 App 内填写存本地。
  */
 public final class AiClient {
-    public static final String MODEL_PRIMARY = "gemini-4-hydrogen";
-    public static final String MODEL_FALLBACK = "gemini-3.5-flash";
-    private static final String BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
-    private static final String SUFFIX = ":generateContent";
+    public static final String MODEL_PRIMARY = "gemini-3.5-flash";
+    public static final String MODEL_FALLBACK = "gemini-3-flash";
+    private static final String URL_CHAT = "https://api.b.ai/v1/chat/completions";
 
     public interface Callback {
         void onSuccess(String text, String model);
@@ -46,19 +45,19 @@ public final class AiClient {
     private static void run(final byte[] image, final String apiKey, final String preferredModel,
                             final String prompt, final Callback cb) {
         if (apiKey == null || apiKey.trim().isEmpty()) {
-            cb.onError("尚未填写 API Key，请先在设置里填写 Gemini API Key");
+            cb.onError("尚未填写 API Key，请先在设置里填写 B.AI 的 API Key");
             return;
         }
         final String key = apiKey.trim();
         new Thread(() -> {
-            String primary = preferredModel == null || preferredModel.isEmpty() ? MODEL_PRIMARY : preferredModel;
+            String primary = preferredModel == null || preferredModel.isEmpty()
+                    || preferredModel.startsWith("gemini-4") ? MODEL_PRIMARY : preferredModel;
             String fallback = MODEL_PRIMARY.equals(primary) ? MODEL_FALLBACK : MODEL_PRIMARY;
             try {
                 String text = call(primary, key, prompt, image);
                 MAIN.post(() -> cb.onSuccess(text, primary));
                 return;
             } catch (ApiException e) {
-                // 主模型不存在/不可用则换备用模型；Key 错误、网络错误不再重试
                 boolean tryFallback = e.fallbackWorthy && !primary.equals(fallback);
                 if (!tryFallback) {
                     MAIN.post(() -> cb.onError(e.getMessage()));
@@ -78,38 +77,39 @@ public final class AiClient {
         HttpURLConnection conn = null;
         try {
             JSONObject body = new JSONObject();
-            JSONArray contents = new JSONArray();
-            JSONObject content = new JSONObject();
-            content.put("role", "user");
-            JSONArray parts = new JSONArray();
-            JSONObject textPart = new JSONObject();
-            textPart.put("text", prompt);
-            parts.put(textPart);
+            body.put("model", model);
+            body.put("temperature", 0.4);
+            body.put("max_tokens", 2048);
+            JSONArray messages = new JSONArray();
+            JSONObject msg = new JSONObject();
+            msg.put("role", "user");
             if (image != null && image.length > 0) {
-                JSONObject inline = new JSONObject();
-                inline.put("mime_type", "image/jpeg");
-                inline.put("data", Base64.encodeToString(image, Base64.NO_WRAP));
+                JSONArray content = new JSONArray();
+                JSONObject textPart = new JSONObject();
+                textPart.put("type", "text");
+                textPart.put("text", prompt);
+                content.put(textPart);
                 JSONObject imgPart = new JSONObject();
-                imgPart.put("inline_data", inline);
-                parts.put(imgPart);
+                imgPart.put("type", "image_url");
+                JSONObject imgUrl = new JSONObject();
+                imgUrl.put("url", "data:image/jpeg;base64," + Base64.encodeToString(image, Base64.NO_WRAP));
+                imgPart.put("image_url", imgUrl);
+                content.put(imgPart);
+                msg.put("content", content);
+            } else {
+                msg.put("content", prompt);
             }
-            content.put("parts", parts);
-            contents.put(content);
-            body.put("contents", contents);
+            messages.put(msg);
+            body.put("messages", messages);
 
-            JSONObject cfg = new JSONObject();
-            cfg.put("temperature", 0.4);
-            cfg.put("maxOutputTokens", 2048);
-            body.put("generationConfig", cfg);
-
-            URL url = new URL(BASE + model + SUFFIX);
+            URL url = new URL(URL_CHAT);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(20000);
             conn.setReadTimeout(90000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            conn.setRequestProperty("x-goog-api-key", key);
+            conn.setRequestProperty("Authorization", "Bearer " + key);
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(payload.length);
             try (OutputStream os = conn.getOutputStream()) {
@@ -154,22 +154,25 @@ public final class AiClient {
     private static String parseText(String resp) {
         try {
             JSONObject root = new JSONObject(resp);
-            JSONArray candidates = root.optJSONArray("candidates");
-            if (candidates == null || candidates.length() == 0) return "";
-            JSONObject cand = candidates.getJSONObject(0);
-            JSONObject content = cand.optJSONObject("content");
-            if (content == null) return "";
-            JSONArray parts = content.optJSONArray("parts");
-            if (parts == null) return "";
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < parts.length(); i++) {
-                String t = parts.getJSONObject(i).optString("text", "");
-                if (!t.isEmpty()) {
-                    if (sb.length() > 0) sb.append("\n");
-                    sb.append(t);
+            JSONArray choices = root.optJSONArray("choices");
+            if (choices == null || choices.length() == 0) return "";
+            JSONObject message = choices.getJSONObject(0).optJSONObject("message");
+            if (message == null) return "";
+            Object content = message.opt("content");
+            if (content instanceof String) return ((String) content).trim();
+            if (content instanceof JSONArray) {
+                JSONArray arr = (JSONArray) content;
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < arr.length(); i++) {
+                    String t = arr.getJSONObject(i).optString("text", "");
+                    if (!t.isEmpty()) {
+                        if (sb.length() > 0) sb.append("\n");
+                        sb.append(t);
+                    }
                 }
+                return sb.toString().trim();
             }
-            return sb.toString().trim();
+            return "";
         } catch (Exception e) {
             return "";
         }
@@ -180,6 +183,7 @@ public final class AiClient {
             JSONObject root = new JSONObject(resp);
             JSONObject err = root.optJSONObject("error");
             if (err != null) return err.optString("message", "");
+            return root.optString("message", "");
         } catch (Exception ignore) {}
         return "";
     }
@@ -189,7 +193,7 @@ public final class AiClient {
         switch (code) {
             case 400: return "请求参数有误或模型不可用" + detail;
             case 401:
-            case 403: return "API Key 无效或没有权限，请检查 Key 是否填写正确" + detail;
+            case 403: return "API Key 无效或没有权限，请检查 B.AI Key 是否填写正确" + detail;
             case 404: return "模型不存在或接口不可用" + detail;
             case 429: return "请求过于频繁或额度已用完，请稍后再试" + detail;
             case 500:
